@@ -17,15 +17,8 @@ extern "C" {
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
-#include "esp_twai.h"
-#include "esp_twai_onchip.h"
-
-/** @brief Frame buffer size based on TWAI-FD configuration */
-#if CONFIG_EXAMPLE_ENABLE_TWAI_FD
-#define TWAI_FRAME_BUFFER_SIZE      TWAIFD_FRAME_MAX_LEN
-#else
-#define TWAI_FRAME_BUFFER_SIZE      TWAI_FRAME_MAX_LEN
-#endif
+#include "esp_check.h"
+#include "twai_utils_defs.h"
 
 /**
  * @brief Time stamp mode for candump-style output
@@ -53,7 +46,6 @@ typedef struct {
     SemaphoreHandle_t tx_done_sem;     /**< Semaphore for TX completion signaling */
     atomic_bool is_tx_pending;         /**< Flag to indicate if TX is in progress */
     twai_frame_t tx_frame;             /**< TX frame structure */
-    uint8_t tx_frame_buffer[TWAI_FRAME_BUFFER_SIZE]; /**< TX frame buffer */
 } twai_send_ctx_t;
 
 /**
@@ -70,6 +62,7 @@ typedef struct {
     timestamp_mode_t timestamp_mode;   /**< Time stamp mode */
     int64_t start_time_us;            /**< Start time in microseconds */
     int64_t last_frame_time_us;       /**< Last frame timestamp for delta */
+    FILE* log_file;                   /**< Log file handle (NULL if not logging) */
 } twai_dump_ctx_t;
 
 /**
@@ -116,6 +109,11 @@ void register_twai_send_commands(void);
 void register_twai_dump_commands(void);
 
 /**
+ * @brief Register TWAI player commands with console
+ */
+void register_twai_player_commands(void);
+
+/**
  * @brief Unregister TWAI core commands and cleanup resources
  */
 void unregister_twai_core_commands(void);
@@ -129,6 +127,11 @@ void unregister_twai_send_commands(void);
  * @brief Unregister TWAI dump commands and cleanup resources
  */
 void unregister_twai_dump_commands(void);
+
+/**
+ * @brief Unregister TWAI player commands and cleanup resources
+ */
+void unregister_twai_player_commands(void);
 
 /**
  * @brief Stop dump and wait for task to exit naturally

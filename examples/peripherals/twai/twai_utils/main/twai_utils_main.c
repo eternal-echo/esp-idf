@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_console.h"
 #include "cmd_twai.h"
+#include "fs_utils.h"
 
 static const char *TAG = "twai_example";
 
@@ -26,6 +27,13 @@ void app_main(void)
     repl_config.prompt = "twai>";
 
     ESP_LOGI(TAG, "Initializing TWAI console example");
+
+    /* Initialize LittleFS for file logging */
+    esp_err_t ret = fs_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize LittleFS (%s)", esp_err_to_name(ret));
+        ESP_LOGI(TAG, "Continuing without file system support");
+    }
 
     /* Initialize console REPL environment based on configuration */
 #if CONFIG_ESP_CONSOLE_UART

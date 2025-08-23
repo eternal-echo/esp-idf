@@ -1,5 +1,5 @@
-| Supported Targets | ESP32 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-H2 | ESP32-H21 | ESP32-P4 | ESP32-S2 | ESP32-S3 |
-| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | -------- | -------- |
+| Supported Targets | ESP32 | ESP32-C2 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-C61 | ESP32-H2 | ESP32-H21 | ESP32-H4 | ESP32-P4 | ESP32-S2 | ESP32-S3 |
+| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | --------- | -------- | -------- | -------- | -------- |
 
 # TWAI Console Example
 
@@ -12,8 +12,10 @@ This example demonstrates using the TWAI (Two-Wire Automotive Interface) driver 
 | `twai_init <controller> -t <tx> -r <rx> [opts]` | Initialize TWAI controller with GPIO and mode options | `ip link set can0 up type can bitrate 500000` |
 | `twai_deinit <controller>` | Deinitialize TWAI controller | `ip link set can0 down` |
 | `twai_send <controller> <frame>` | Send TWAI frame (standard/extended/RTR/FD) | `cansend can0 123#DEADBEEF` |
-| `twai_dump <controller>[,filter] [-t mode]` / `twai_dump <controller> --stop` | Monitor TWAI traffic with hardware filtering and timestamps | `candump can0` |
-| `twai_info <controller>` | Display controller configuration, status | `ip -details link show can0` |
+| `twai_dump <controller>[,filter] [-t mode] [-l file]` / `twai_dump <controller> --stop` | Monitor TWAI traffic with hardware filtering, timestamps, and file logging | `candump can0` / `candump -l logfile can0` |
+| `twai_player <filename> [-v]` | Replay frames from log file and display analysis | `canplayer logfile` |
+
+| `twai_info <controller>` | Display controller configuration and status | `ip -details link show can0` |
 | `twai_recover <controller> [-t <ms>]` | Recover controller from Bus-Off state | N/A |
 
 - Note: `twai_dump` runs continuously in the background. Use `twai_dump <controller> --stop ` to stop monitoring.
@@ -52,6 +54,7 @@ twai> twai_init twai0 -t 4 -r 4 --loopback --self-test
 
 # Send a test frame
 twai> twai_send twai0 123#DEADBEEF
+twai>
 
 # Check controller status
 twai> twai_info twai0
@@ -65,12 +68,16 @@ This mode is ideal for learning the commands, testing application logic, and deb
 idf.py menuconfig
 ```
 
-Navigate to **Example Configuration** -> **TWAI Configuration** and configure:
+Navigate to **Example Configuration** → **TWAI Configuration** and configure:
 
-- **Default Arbitration Bitrate**: Default arbitration bitrate in bits per second (bps).
-- **Default FD Data Bitrate**: Default data bitrate for TWAI-FD in bits per second (bps).
-- **Enable TWAI-FD Support**: Enable TWAI-FD (Flexible Data-rate) support (default: disabled)
-- **TX Queue Length**: Length of the transmission queue for TWAI messages (default: 10)
+- **Default Arbitration Bitrate (bps)**: default **500000**
+- **Default FD Data Bitrate (bps)**: default **1000000**
+- **Enable TWAI-FD Support**: default **disabled**
+- **TX Queue Length**: default **10**
+- **TWAI Dump Queue Size**: default **32**
+- **TWAI Dump Task Stack Size (bytes)**: default **4096**
+- **TWAI Dump Task Priority**: default **10**
+- **TWAI Dump Task Timeout (ms)**: default **300**
 
 **Note:** For every controller, you must specify the TX and RX pins explicitly with the `-t` and `-r` options when issuing `twai_init`. Failing to do so will make initialization return an error.
 
@@ -94,7 +101,7 @@ Initializes and starts the TWAI driver. **TX and RX pins are required.**
 - `-t, --tx`: TX GPIO pin number (required).
 - `-r, --rx`: RX GPIO pin number (required).
 - `-b, --bitrate`: Arbitration bitrate in bps (default: CONFIG_EXAMPLE_DEFAULT_BITRATE).
-- `-B, --fd-bitrate`: Data bitrate for TWAI-FD (FD-capable chips only, default: CONFIG_EXAMPLE_DEFAULT_FD_BITRATE).
+- `-B, --fd-bitrate`: Data bitrate for TWAI-FD (FD-capable controllers only, default: CONFIG_EXAMPLE_DEFAULT_FD_BITRATE).
 - `--loopback`: Enable loopback mode.
 - `--self-test`: Enable self-test mode (internal loopback).
 - `--listen`: Enable listen-only mode.
@@ -117,7 +124,7 @@ Sends a standard, extended, RTR, or TWAI-FD frame.
 - **Standard:** `123#DEADBEEF` (11-bit ID)
 - **Extended:** `12345678#CAFEBABE` (29-bit ID)
 - **RTR:** `456#R` or `456#R8` (Remote Transmission Request)
-- **TWAI-FD:** `123##{flags}{data}` (FD-capable chips only)
+- **TWAI-FD:** `123##{flags}{data}` (FD-capable controllers only)
   - **flags**: single hex nibble `0..F`
     - bit0 (`0x1`) = BRS (Bit Rate Switch, accelerate data phase)
     - bit1 (`0x2`) = ESI (Error State Indicator)
@@ -126,24 +133,30 @@ Sends a standard, extended, RTR, or TWAI-FD frame.
   - example: `123##1DEADBEEF` (BRS enabled, data = DE AD BE EF)
 
 ### `twai_dump`
-Monitors TWAI bus messages with filtering and candump-style output. This command runs in the background.
+Monitor TWAI traffic with hardware filtering, timestamps, and optional file logging. Runs in background.
 
-**Usage:**
-- `twai_dump [-t <mode>] <controller>[,filter...]`
-- `twai_dump <controller> --stop`
+**Usage**
+- `twai_dump <controller>[,filters...] [-t <mode>] [-l <file>]`
+- `twai_dump --stop <controller>`
 
-- **Options:**
-- `-t <mode>`: Timestamp mode. Output format is `(seconds.microseconds)` with 6-digit microsecond precision, e.g. `(1640995200.890123)`.
-  - `a`: Absolute time (esp_timer microseconds since boot)
-  - `d`: Delta time between frames (time since previous frame)
-  - `z`: Zero-relative time from start (time since dump started)
-  - `n`: No timestamp (default)
-- `--stop`: Stop monitoring the specified controller.
+**Options**
+- `-t <mode>`: timestamp mode — `a`(absolute), `d`(delta), `z`(zero-relative), `n`(none; default); format `(seconds.microseconds)`, 6-digit µs precision
+- `-l <file>`: log to file
+- `--stop`: stop monitoring for the specified controller
 
-**Filter Formats:**
-- `id:mask`: Mask filter (e.g., `123:7FF`).
-- `low-high`: Range filter (e.g., `100-200`, FD-capable chips only).
-- Multiple filters can be combined with commas (e.g., `twai0,123:7FF,100-200`).
+**Filters**
+- `id:mask` — mask filter (e.g. `123:7FF`)
+- `low-high` — range filter (e.g. `100-200`, **FD-capable controllers only**)
+- Multiple filters can be comma-separated after the controller (e.g. `twai0,123:7FF,100-200`)
+
+**Examples**
+```bash
+twai_dump twai0                         # monitor all frames
+twai_dump -t a -l log.txt twai0
+twai_dump twai0,123:7FF                 # mask filter
+twai_dump twai0,100-200                 # range filter (FD-capable controllers only)
+twai_dump --stop twai0
+```
 
 ### `twai_info`
 Displays the TWAI controller's configuration and real-time status.
@@ -200,6 +213,7 @@ GPIOs: TX=GPIO4, RX=GPIO5
 
 # Send standard frame on controller 0
 twai> twai_send twai0 123#DEADBEEF
+twai>
 
 # Start monitoring controller 0 (accept all frames)
 twai> twai_dump twai0
@@ -223,6 +237,7 @@ GPIOs: TX=GPIO4, RX=GPIO5
 
 # Send FD frame with BRS on controller 0
 twai> twai_send twai0 456##1DEADBEEFCAFEBABE1122334455667788
+twai>
 ```
 
 ### PC Environment Setup (For Full Testing)
@@ -283,6 +298,7 @@ candump can0
 # ESP32: Initialize controller 0 and send frame
 twai> twai_init twai0 -t 4 -r 5
 twai> twai_send twai0 123#DEADBEEF
+twai>
 
 # PC shows: can0  123   [4]  DE AD BE EF
 # ESP32 shows: twai0  123  [4]  DE AD BE EF
@@ -309,11 +325,11 @@ twai> twai_dump twai0 --stop
 - **Standard frames:** `123#DEADBEEF` (11-bit ID)
 - **Extended frames:** `12345678#CAFEBABE` (29-bit ID)  
 - **RTR frames:** `456#R8` (Remote Transmission Request)
-- **TWAI-FD frames:** `123##1DEADBEEF` (FD with flags, FD-capable chips only)
+- **TWAI-FD frames:** `123##1DEADBEEF` (FD with flags, FD-capable controllers only)
 - **Data separators:** `123#DE.AD.BE.EF` (dots ignored)
 
 
-### TWAI-FD Frame Format and Examples (FD-capable chips only)
+### TWAI-FD Frame Format and Examples (FD-capable controllers only)
 
 TWAI-FD frames use two `#` characters: `ID##{flags}{data}`.
 
@@ -383,7 +399,7 @@ twai> twai_dump twai0,123:7FF
 twai> twai_dump twai0,100:7F0
   Mask Filter 0: ID=0x00000100, mask=0x000007F0, STD
 
-# Monitor controller 0 with range filter (0xa to 0x15) - FD-capable chips only
+# Monitor controller 0 with range filter (0xa to 0x15) - FD-capable controllers only
 twai> twai_dump twai0,a-15
   Range Filter 0: 0x0000000a - 0x00000015, STD
 
@@ -413,7 +429,7 @@ twai> twai_dump twai0
 twai> twai_dump twai0 --stop
 ```
 
-**Filter Types (FD-capable chips only):**
+**Filter Types (FD-capable controllers only):**
 - **Mask filters:** `id:mask` format - Uses bitwise matching with configurable mask
 - **Range filters:** `low-high` format - Hardware range filtering for ID ranges
 - **Mixed filtering:** Combine both types in one command for maximum flexibility
@@ -429,6 +445,7 @@ twai> twai_send twai0 123#DEADBEEF
 # Frame appears immediately in dump output:
   twai0  123  [4]  DE AD BE EF
 twai> twai_dump twai0 --stop
+twai>
 ```
 **Note:** This mode is perfect for testing TWAI functionality without external transceivers or wiring. The same GPIO is used for both TX and RX, and the combination of `--loopback` and `--self-test` flags ensures frames are properly transmitted and received internally.
 
@@ -439,15 +456,17 @@ twai> twai_dump twai0
 twai> twai_send twai0 123#54455354
 # Frame appears immediately in dump output:
   twai0  123  [4]  54 45 53 54
+twai>
 
 # Stop monitoring when done
 twai> twai_dump twai0 --stop
 
-# FD loopback test (FD-capable chips only)
+# FD loopback test (FD-capable controllers only)
 twai> twai_init twai0 -t 4 -r 5 --loopback -B 2000000
 twai> twai_dump twai0
 twai> twai_send twai0 456##1DEADBEEFCAFEBABE1122334455667788
   twai0  456  [16]  DE AD BE EF CA FE BA BE 11 22 33 44 55 66 77 88  # FD frame (BRS)
+twai>
 
 # Stop monitoring
 twai> twai_dump twai0 --stop
@@ -549,6 +568,7 @@ sudo ip link set can0 up type can bitrate 1000000 dbitrate 4000000 fd on
 # Test if basic TWAI functionality works
 twai> twai_init twai0 -t 4 -r 4 --loopback --self-test
 twai> twai_send twai0 123#DEADBEEF
+twai>
 # If this fails, check ESP-IDF installation and chip support
 ```
 

@@ -320,7 +320,6 @@ void format_twaidump_frame(timestamp_mode_t timestamp_mode, const twai_frame_t *
         pos += snprintf(output_line + pos, max_len - pos, "[R%d]", frame->header.dlc);
     } else {
         /* Data frame: add DLC and data bytes with spaces */
-        printf("frame->header.dlc: %d\n", frame->header.dlc);
         int actual_len = twaifd_dlc2len(frame->header.dlc);
         pos += snprintf(output_line + pos, max_len - pos, "[%d]", actual_len);
         for (int i = 0; i < actual_len && i < frame->buffer_len && pos < max_len - 4; i++) {
@@ -332,4 +331,120 @@ void format_twaidump_frame(timestamp_mode_t timestamp_mode, const twai_frame_t *
     if (pos < max_len - 1) {
         pos += snprintf(output_line + pos, max_len - pos, "\n");
     }
+}
+
+void format_dump_frame(const twai_frame_t *frame, int64_t frame_timestamp,
+                       int controller_id, char *output_line, size_t max_len)
+{
+    if (!frame || !output_line || max_len == 0) {
+        return;
+    }
+
+    int pos = 0;
+    uint64_t seconds = frame_timestamp / 1000000;
+    uint64_t microseconds = frame_timestamp % 1000000;
+
+    /* Format: (timestamp) interface id#data... */
+    /* Example: (1640995200.890123) twai0 123#DEADBEEF */
+
+    /* Write timestamp */
+    pos += snprintf(output_line + pos, max_len - pos, "(%" PRIu64 ".%06" PRIu64 ") twai%d ",
+                    seconds, microseconds, controller_id);
+
+    /* Write CAN ID based on format */
+    if (frame->header.ide) {
+        pos += snprintf(output_line + pos, max_len - pos, "%08" PRIX32 "#", frame->header.id);
+    } else {
+        pos += snprintf(output_line + pos, max_len - pos, "%03" PRIX32 "#", frame->header.id);
+    }
+
+    /* Handle RTR frames */
+    if (frame->header.rtr) {
+        pos += snprintf(output_line + pos, max_len - pos, "R");
+        if (frame->header.dlc > 0) {
+            pos += snprintf(output_line + pos, max_len - pos, "%d", frame->header.dlc);
+        }
+    } else {
+        /* Write data bytes */
+        for (int i = 0; i < frame->buffer_len && pos < max_len - 3; i++) {
+            pos += snprintf(output_line + pos, max_len - pos, "%02X", frame->buffer[i]);
+        }
+    }
+
+    /* Add newline */
+    if (pos < max_len - 1) {
+        pos += snprintf(output_line + pos, max_len - pos, "\n");
+    }
+}
+
+int parse_dump_frame(const char *line, uint64_t *frame_timestamp,
+                     int *controller_id, twai_frame_t *frame)
+{
+    if (!line || !frame) {
+        return PARSE_INVALID_ARG;
+    }
+
+    /* Parse candump format: (timestamp) interface id#data */
+    /* Example: (1640995200.890123) twai0 123#DEADBEEF */
+
+    uint64_t seconds, microseconds;
+    int ctrl_id;
+    char interface[16];
+    char frame_part[TWAI_MAX_FILENAME_LEN];
+
+    int parsed = sscanf(line, "(%" SCNu64 ".%" SCNu64 ") %15s %127s",
+                        &seconds, &microseconds, interface, frame_part);
+    if (parsed != 4) {
+        return PARSE_ERROR;
+    }
+
+    /* Extract controller ID from interface name (twai0 -> 0) */
+    if (sscanf(interface, "twai%d", &ctrl_id) != 1) {
+        return PARSE_ERROR;
+    }
+
+    /* Set output parameters */
+    if (frame_timestamp) {
+        *frame_timestamp = seconds * 1000000 + microseconds;
+    }
+    if (controller_id) {
+        *controller_id = ctrl_id;
+    }
+
+    /* Parse frame part using existing parser functions */
+    /* Reset frame header, but preserve buffer pointer and length */
+    uint8_t *saved_buffer = frame->buffer;
+    size_t saved_buffer_len = frame->buffer_len;
+    memset(frame, 0, sizeof(twai_frame_t));
+    frame->buffer = saved_buffer;
+    frame->buffer_len = saved_buffer_len;
+
+    /* Find # separator and determine frame type */
+    const char *sep;
+    int hash_count;
+    int res = locate_hash(frame_part, &sep, &hash_count);
+    if (res != PARSE_OK) {
+        return res;
+    }
+
+    /* Parse ID */
+    size_t id_len = (size_t)(sep - frame_part);
+    res = parse_twai_id(frame_part, id_len, frame);
+    if (res != PARSE_OK) {
+        return res;
+    }
+
+    /* Parse frame body */
+    const char *body = sep + hash_count;
+
+    if (hash_count == 2) {
+        /* TWAI-FD frame */
+        frame->header.fdf = 1;
+        res = parse_twaifd_frame(body, frame);
+    } else {
+        /* Classic TWAI frame */
+        res = parse_classic_frame(body, frame);
+    }
+
+    return res;
 }

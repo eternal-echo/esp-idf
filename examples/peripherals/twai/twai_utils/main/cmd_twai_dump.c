@@ -16,10 +16,11 @@
 #include "esp_err.h"
 #include "esp_twai.h"
 #include "esp_twai_onchip.h"
-#include "cmd_twai_internal.h"
 #include "esp_timer.h"
 #include "esp_check.h"
+#include "fs_utils.h"
 #include "twai_utils_parser.h"
+#include "twai_utils_defs.h"
 
 #define DUMP_OUTPUT_LINE_SIZE 128
 /**
@@ -36,6 +37,7 @@ static struct {
     struct arg_str *controller_filter;  /**< Format: <controller>[,<id>:<mask>[,<id>:<mask>...]] */
     struct arg_lit *stop;               /**< Stop option: --stop */
     struct arg_str *timestamp;          /**< Timestamp mode: -t <mode> */
+    struct arg_str *logfile;            /**< Log file: -l <filename> */
     struct arg_end *end;
 } twai_dump_args;
 
@@ -199,7 +201,6 @@ static void dump_task(void *parameter)
     twai_controller_ctx_t *controller = (twai_controller_ctx_t *)parameter;
     twai_dump_ctx_t *dump_ctx = &(controller->dump_ctx);
     int controller_id = controller - g_twai_controller_ctx;
-    char output_line[DUMP_OUTPUT_LINE_SIZE];
 
     ESP_LOGD(TAG, "Dump task started for controller %d", controller_id);
 
@@ -207,14 +208,29 @@ static void dump_task(void *parameter)
         rx_queue_item_t item;
         if (xQueueReceive(dump_ctx->rx_queue, &item, pdMS_TO_TICKS(CONFIG_EXAMPLE_DUMP_TASK_TIMEOUT_MS)) == pdPASS) {
 
+            char line_buffer[TWAI_LINE_BUFFER_SIZE];
             format_twaidump_frame(dump_ctx->timestamp_mode, &item.frame, item.timestamp_us,
                                   dump_ctx->start_time_us, &dump_ctx->last_frame_time_us,
-                                  controller_id, output_line, sizeof(output_line));
-            printf("%s", output_line);
+                                  controller_id, line_buffer, sizeof(line_buffer));
+            printf("%s", line_buffer);
+
+            /* Write to log file if enabled */
+            if (dump_ctx->log_file) {
+                esp_err_t write_ret = fs_save_frame(dump_ctx->log_file, item.timestamp_us, controller_id, &item.frame);
+                if (write_ret != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to write frame to log file: %s", esp_err_to_name(write_ret));
+                }
+            }
         }
     }
 
-    /* Clean up our own resources */
+    /* Close log file if it was opened */
+    if (dump_ctx->log_file) {
+        fclose(dump_ctx->log_file);
+        dump_ctx->log_file = NULL;
+    }
+
+    /* Clean up task handle atomically */
     vTaskSuspendAll();
     dump_ctx->dump_task_handle = NULL;
     xTaskResumeAll();
@@ -441,6 +457,26 @@ static int twai_dump_handler(int argc, char **argv)
         }
     }
 
+    /* Parse log file option */
+    if (twai_dump_args.logfile->count > 0) {
+        const char *filename = twai_dump_args.logfile->sval[0];
+
+        /* Validate filename */
+        ESP_RETURN_ON_FALSE(strlen(filename) > 0, ESP_ERR_INVALID_ARG, TAG, "Invalid log filename (empty)");
+
+        /* Open file using new simplified API */
+        controller->dump_ctx.log_file = fs_open(filename, "a");
+        ESP_RETURN_ON_FALSE(controller->dump_ctx.log_file != NULL, ESP_FAIL, TAG, "Failed to open log file: %s", filename);
+
+        ESP_LOGI(TAG, "File logging enabled: %s", filename);
+    } else {
+        /* No file logging - ensure file is closed */
+        if (controller->dump_ctx.log_file) {
+            fclose(controller->dump_ctx.log_file);
+            controller->dump_ctx.log_file = NULL;
+        }
+    }
+
     /* Initialize timestamp base time */
     int64_t current_time = esp_timer_get_time();
     controller->dump_ctx.start_time_us = current_time;
@@ -519,17 +555,20 @@ void register_twai_dump_commands(void)
                                    "Stop monitoring the specified controller");
     twai_dump_args.timestamp = arg_str0("t", "timestamp", "<mode>",
                                         "Timestamp mode: a=absolute, d=delta, z=zero, n=none (default: n)");
-    twai_dump_args.end = arg_end(3);
+    twai_dump_args.logfile = arg_str0("l", "logfile", "<filename>",
+                                      "Log frames to file (standard format)");
+    twai_dump_args.end = arg_end(4);
 
     const esp_console_cmd_t cmd = {
         .command = "twai_dump",
         .help = "Monitor TWAI bus messages with timestamps\n"
         "Usage:\n"
-        "  twai_dump [-t <mode>] <controller>[,filter...]\n"
+        "  twai_dump [-t <mode>] [-l <filename>] <controller>[,filter...]\n"
         "  twai_dump <controller> --stop\n"
         "\n"
         "Options:\n"
         "  -t <mode>     Timestamp mode: a=absolute, d=delta, z=zero, n=none (default: n)\n"
+        "  -l <filename> Log frames to file (standard format)\n"
         "  --stop        Stop monitoring the specified controller\n"
         "\n"
         "Filter formats:\n"
@@ -537,10 +576,12 @@ void register_twai_dump_commands(void)
         "  low-high      Range filter (e.g., a-15)\n"
         "\n"
         "Examples:\n"
-        "  twai_dump twai0                 # Monitor without timestamps (default)\n"
-        "  twai_dump -t a twai0            # Monitor with absolute timestamps\n"
-        "  twai_dump -t d twai0            # Monitor with delta timestamps\n"
-        "  twai_dump -t n twai0,123:7FF    # Monitor ID 0x123 without timestamps\n"
+        "  twai_dump twai0                        # Monitor without timestamps (default)\n"
+        "  twai_dump -t a twai0                   # Monitor with absolute timestamps\n"
+        "  twai_dump -t d twai0                   # Monitor with delta timestamps\n"
+        "  twai_dump -l twai.log twai0            # Monitor and log to file\n"
+        "  twai_dump -t a -l twai.log twai0       # Monitor with timestamps and logging\n"
+        "  twai_dump -t n twai0,123:7FF           # Monitor ID 0x123 without timestamps\n"
         "  twai_dump twai0,a-15            # Monitor range: [0xa, 0x15]\n"
         "  twai_dump twai0,123:7FF,a-15    # Mix mask and range filters\n"
         "  twai_dump twai0,000-666         # Monitor range: [0x000, 0x666]\n"

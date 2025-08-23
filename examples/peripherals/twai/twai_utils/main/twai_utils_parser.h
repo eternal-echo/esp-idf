@@ -232,6 +232,33 @@ void format_twaidump_frame(timestamp_mode_t timestamp_mode, const twai_frame_t *
                            int controller_id, char *output_line, size_t max_len);
 
 /**
+ * @brief Format TWAI frame in standard format for file logging
+ *
+ * @param[in] frame TWAI frame structure
+ * @param[in] frame_timestamp Frame timestamp in microseconds
+ * @param[in] controller_id Controller ID for interface name
+ * @param[out] output_line Buffer to store formatted frame line
+ * @param[in] max_len Maximum length of output line buffer
+ */
+void format_dump_frame(const twai_frame_t *frame, int64_t frame_timestamp,
+                       int controller_id, char *output_line, size_t max_len);
+
+/**
+ * @brief Parse standard format line and extract frame information
+ *
+ * Parses standard format: (timestamp) interface id#data
+ * Example: (1640995200.890123) twai0 123#DEADBEEF
+ *
+ * @param[in] line Standard format line to parse
+ * @param[out] frame_timestamp Pointer to store parsed timestamp in microseconds (can be NULL)
+ * @param[out] controller_id Pointer to store parsed controller ID (can be NULL)
+ * @param[out] frame Pointer to store parsed TWAI frame
+ * @return PARSE_OK on success, PARSE_ERROR on parse error, PARSE_INVALID_ARG on invalid arguments
+ */
+int parse_dump_frame(const char *line, uint64_t *frame_timestamp,
+                     int *controller_id, twai_frame_t *frame);
+
+/**
  * @brief Parse the controller ID string and return the end of the controller substring
  *
  * This function parses a controller string in the format "twai0", "twai1", ..., "twaix"

@@ -14,6 +14,7 @@
 #include "cmd_twai.h"
 #include "esp_log.h"
 #include "esp_console.h"
+#include "fs_utils.h"
 #include "cmd_twai_internal.h"
 
 static const char *TAG = "cmd_twai";
@@ -39,11 +40,13 @@ void register_twai_commands(void)
     register_twai_core_commands();
     register_twai_send_commands();
     register_twai_dump_commands();
+    register_twai_player_commands();
     ESP_LOGI(TAG, "TWAI commands registered successfully");
 }
 
 void unregister_twai_commands(void)
 {
+    unregister_twai_player_commands();
     unregister_twai_dump_commands();
     unregister_twai_send_commands();
     unregister_twai_core_commands();

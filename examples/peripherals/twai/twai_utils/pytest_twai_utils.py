@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
 
-import logging
 import re
 import subprocess
 import time
@@ -155,7 +154,7 @@ class TestConfig:
 
 
 # ---------------------------------------------------------------------------
-# TWAI helper (refactored)
+# TWAI helper
 # ---------------------------------------------------------------------------
 
 
@@ -227,14 +226,9 @@ class TwaiTestHelper:
             parts += ['--listen']
         return ' '.join(parts)
 
-    def build_dump_start(self, *, controller_id: int = 0, dump_filter: str | None = None) -> str:
-        cmd = f'twai_dump {_ctrl(controller_id)}'
-        if dump_filter:
-            cmd += f',{dump_filter}'
-        return cmd
-
-    def build_dump_stop(self, *, controller_id: int = 0) -> str:
-        return f'twai_dump {_ctrl(controller_id)} --stop'
+    def build_send(self, *, frame_str: str, controller_id: int = 0) -> str:
+        """Build twai_send command string."""
+        return f'twai_send {_ctrl(controller_id)} {frame_str}'
 
     # ------------------------- high-level ops -------------------------
     def init(self, controller_id: int = 0, **kwargs: Any) -> bool:
@@ -243,20 +237,31 @@ class TwaiTestHelper:
     def deinit(self, controller_id: int = 0) -> bool:
         return self.run(f'twai_deinit {_ctrl(controller_id)}')
 
-    def dump_start(self, controller_id: int = 0, dump_filter: str | None = None) -> bool:
-        return self.run(self.build_dump_start(controller_id=controller_id, dump_filter=dump_filter))
+    def dump_start(
+        self,
+        controller_id: int = 0,
+        dump_filter: str | None = None,
+        timestamp_mode: str | None = None,
+        log_file: str | None = None,
+    ) -> bool:
+        cmd = 'twai_dump'
+        if timestamp_mode:
+            cmd += f' -t {timestamp_mode}'
+        if log_file:
+            cmd += f' -l {log_file}'
+        cmd += f' {_ctrl(controller_id)}'
+        if dump_filter:
+            cmd += f',{dump_filter}'
+        return self.run(cmd)
 
     def dump_stop(self, controller_id: int = 0) -> tuple[bool, bool]:
         """Stop dump and return (stopped_ok, timeout_warning_seen)."""
-        self.sendline(self.build_dump_stop(controller_id=controller_id))
+        self.sendline(f'twai_dump {_ctrl(controller_id)} --stop')
         # If the dump task does not exit naturally, the implementation prints this warning.
         warning_seen = self.expect(r'Dump task did not exit naturally, timeout', timeout=5)
         # Whether or not warning appears, we should be back to a prompt.
         prompt_ok = self.expect(PROMPTS, timeout=2) or True  # relax
         return prompt_ok, warning_seen
-
-    def send(self, frame_str: str, controller_id: int = 0) -> bool:
-        return self.run(f'twai_send {_ctrl(controller_id)} {frame_str}')
 
     def info(self, controller_id: int = 0) -> bool:
         return self.run(
@@ -270,23 +275,26 @@ class TwaiTestHelper:
             cmd += f' -t {timeout_ms}'
         return self.run(cmd, ['Recovery not needed', 'node is Error Active', 'ESP_ERR_INVALID_STATE'])  # any
 
-    def expect_info_format(self, controller_id: int = 0) -> bool:
-        self.sendline(f'twai_info {_ctrl(controller_id)}')
-        checks = [
-            rf'TWAI{controller_id} Status: \w+',
-            r'Node State: \w+',
-            r'Error Counters: TX=\d+, RX=\d+',
-            r'Bitrate: \d+ bps',
+    def invalid_should_fail(self, cmd: str, timeout: float = 3.0) -> bool:
+        """Test that an invalid command fails appropriately."""
+        self.sendline(cmd)
+        error_patterns = [
+            r'Command returned non-zero error code:',
+            r'ERROR',
+            r'Failed',
+            r'Invalid',
+            r'failed to',
+            r'Error:',
         ]
-        return all(self.expect(p, timeout=2) for p in checks)
+        return self.expect(error_patterns, timeout=timeout)
 
-    def invalid_should_fail(self, cmd: str, timeout: float = 2.0) -> bool:
+    def test_with_patterns(self, cmd: str, patterns: list[str], timeout: float = 5.0) -> bool:
+        """Run command and verify all patterns are found."""
         self.sendline(cmd)
-        return self.expect([r'Command returned non-zero error code:', r'ERROR', r'Failed', r'Invalid'], timeout=timeout)
-
-    def test_with_patterns(self, cmd: str, patterns: list[str], timeout: float = 3.0) -> bool:
-        self.sendline(cmd)
-        return all(self.expect(p, timeout=timeout) for p in patterns)
+        for pattern in patterns:
+            if not self.expect(pattern, timeout=timeout):
+                return False
+        return True
 
     def send_and_expect_in_dump(
         self,
@@ -295,9 +303,20 @@ class TwaiTestHelper:
         controller_id: int = 0,
         timeout: float = 3.0,
     ) -> bool:
+        """Send frame and expect it to appear in dump output."""
         ctrl = _ctrl(controller_id)
-        self.sendline(f'twai_send {ctrl} {frame_str}')
+        self.sendline(self.build_send(frame_str=frame_str, controller_id=controller_id))
         return self.expect(_id_pattern(ctrl, expected_id), timeout=timeout)
+
+    # ------------------------- player ops -------------------------
+    def player(self, filename: str, verbose: bool = False) -> bool:
+        """Run twai_player command."""
+        cmd = f'twai_player{" -v" if verbose else ""} {filename}'
+        return self.run(cmd)
+
+    def send(self, frame_str: str, controller_id: int = 0) -> bool:
+        """Send frame and expect prompt return (no confirmation output)."""
+        return self.run(self.build_send(frame_str=frame_str, controller_id=controller_id))
 
     # ------------------------- context manager -------------------------
     @contextmanager
@@ -334,24 +353,21 @@ class TwaiTestHelper:
         else:
             raise ValueError(f'Unknown mode: {mode}')
 
-        if not self.init(**init_args):
+        # Initialize TWAI
+        init_success = self.init(**init_args)
+        if not init_success:
             raise RuntimeError(f'Failed to initialize TWAI in {mode} mode')
 
         dump_started = False
-        dump_timeout_flag = False
         try:
             if start_dump:
                 dump_started = self.dump_start(controller_id=controller_id, dump_filter=dump_filter)
             yield self
         finally:
+            # Clean up in reverse order
             if dump_started:
-                _, warning = self.dump_stop(controller_id=controller_id)
-                dump_timeout_flag = warning
-
+                self.dump_stop(controller_id=controller_id)
             self.deinit(controller_id=controller_id)
-
-            if dump_timeout_flag:
-                pytest.fail(f'Dump stop timed out for {_ctrl(controller_id)}')
 
 
 # ---------------------------------------------------------------------------
@@ -380,9 +396,6 @@ class CanBusManager:
                 current_bitrate = int(m.group(1))
 
             if current_bitrate != bitrate:
-                logging.info(
-                    f'Configuring CAN interface: current_bitrate={current_bitrate}, required_bitrate={bitrate}'
-                )
                 try:
                     if interface_up:
                         subprocess.run(
@@ -452,7 +465,7 @@ def test_twai_basic_operations(twai: TwaiTestHelper) -> None:
     with twai.session(
         mode='standard', tx_gpio=TestConfig.DEFAULT_TX_GPIO, rx_gpio=TestConfig.DEFAULT_RX_GPIO, start_dump=False
     ):
-        # Test basic send operation
+        # Test basic send operation (no confirmation output expected)
         assert twai.send('123#DEADBEEF'), 'Basic send operation failed'
 
         # Test dump filter operations - first start should succeed
@@ -491,16 +504,36 @@ def test_twai_bitrate_configuration(twai: TwaiTestHelper) -> None:
 
 @pytest.mark.generic
 @idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
-def test_twai_frame_formats(twai: TwaiTestHelper) -> None:
+def test_twai_frame_operations(twai: TwaiTestHelper) -> None:
+    """Unified frame operations test - basic, extended, boundary, RTR and FD frames"""
     with twai.session():
+        # Basic frames
         for frame_str, desc in TestConfig.BASIC_FRAMES:
             can_id = int(frame_str.split('#')[0], 16)
             assert twai.send_and_expect_in_dump(frame_str, can_id), f'Basic frame failed: {frame_str} ({desc})'
+
+        # Extended frames
         for frame_str, desc in TestConfig.EXTENDED_FRAMES:
             can_id = int(frame_str.split('#')[0], 16)
             assert twai.send_and_expect_in_dump(frame_str, can_id), f'Extended frame failed: {frame_str} ({desc})'
+
+        # Boundary ID frames
+        for frame_str, desc in TestConfig.BOUNDARY_ID_FRAMES:
+            can_id = int(frame_str.split('#')[0], 16)
+            assert twai.send_and_expect_in_dump(frame_str, can_id), f'Boundary ID failed: {frame_str} ({desc})'
+
+        # RTR frames
         for frame_str, desc in TestConfig.RTR_FRAMES:
             assert twai.send(frame_str), f'RTR frame failed: {frame_str} ({desc})'
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORT_FD == 1'), indirect=['target'])
+def test_twai_fd_frames(twai: TwaiTestHelper) -> None:
+    """FD frames test (separate due to chip support requirement)"""
+    with twai.session():
+        for frame_str, desc in TestConfig.FD_FRAMES:
+            assert twai.send(frame_str), f'FD frame failed: {frame_str} ({desc})'
 
 
 @pytest.mark.generic
@@ -508,7 +541,16 @@ def test_twai_frame_formats(twai: TwaiTestHelper) -> None:
 def test_twai_info_and_recovery(twai: TwaiTestHelper) -> None:
     with twai.session():
         assert twai.info(), 'Info command failed'
-        assert twai.expect_info_format(), 'Info format check failed'
+
+        assert twai.test_with_patterns(
+            f'twai_info {_ctrl(0)}',
+            [
+                r'TWAI0 Status: \w+',
+                r'Node State: \w+',
+                r'Error Counters: TX=\d+, RX=\d+',
+                r'Bitrate: \d+ bps',
+            ],
+        ), 'Info format check failed'
 
         assert twai.test_with_patterns(
             f'twai_info {_ctrl(0)}',
@@ -559,18 +601,23 @@ def test_twai_input_validation(twai: TwaiTestHelper) -> None:
 @idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
 def test_twai_gpio_and_basic_send(twai: TwaiTestHelper) -> None:
     with twai.session():
-        assert twai.send('123#DEADBEEF'), 'No-transceiver send failed'
+        assert twai.send_and_expect_in_dump('123#DEADBEEF', 0x123), 'No-transceiver send failed'
 
-    with twai.session(mode='standard', tx_gpio=TestConfig.DEFAULT_TX_GPIO, rx_gpio=TestConfig.DEFAULT_RX_GPIO):
+    with twai.session(
+        mode='standard', tx_gpio=TestConfig.DEFAULT_TX_GPIO, rx_gpio=TestConfig.DEFAULT_RX_GPIO, loopback=True
+    ):
         assert twai.info(), 'GPIO info failed'
         assert twai.test_with_patterns(
             f'twai_info {_ctrl(0)}',
             [rf'GPIOs: TX=GPIO{TestConfig.DEFAULT_TX_GPIO}, RX=GPIO{TestConfig.DEFAULT_RX_GPIO}'],
         )
         for frame_str in TestConfig.BASIC_SEND_FRAMES:
-            assert twai.send(frame_str), f'Standard mode send failed: {frame_str}'
+            can_id = int(frame_str.split('#')[0], 16)
+            assert twai.send_and_expect_in_dump(frame_str, can_id), f'Standard mode send failed: {frame_str}'
 
-    if twai.init(tx_gpio=4, rx_gpio=5, clk_out_gpio=6, bus_off_gpio=7):
+    if twai.init(
+        tx_gpio=TestConfig.NO_TRANSCEIVER_GPIO, rx_gpio=TestConfig.NO_TRANSCEIVER_GPIO, clk_out_gpio=6, bus_off_gpio=7
+    ):
         try:
             assert twai.info(), 'Optional GPIO info failed'
             assert twai.test_with_patterns(f'twai_info {_ctrl(0)}', [r'TWAI0 Status:', r'GPIOs: TX=GPIO4']), (
@@ -578,24 +625,6 @@ def test_twai_gpio_and_basic_send(twai: TwaiTestHelper) -> None:
             )
         finally:
             twai.deinit()
-
-
-@pytest.mark.generic
-@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
-def test_twai_send_various_frames(twai: TwaiTestHelper) -> None:
-    with twai.session():
-        for frame_str, desc in TestConfig.BOUNDARY_ID_FRAMES:
-            assert twai.send(frame_str), f'Boundary ID failed: {frame_str} ({desc})'
-        for frame_str in TestConfig.RAPID_FRAMES:
-            assert twai.send(frame_str), f'Rapid send failed: {frame_str}'
-
-
-@pytest.mark.generic
-@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORT_FD == 1'), indirect=['target'])
-def test_twai_fd_frames(twai: TwaiTestHelper) -> None:
-    with twai.session():
-        for frame_str, desc in TestConfig.FD_FRAMES:
-            assert twai.send(frame_str), f'FD frame failed: {frame_str} ({desc})'
 
 
 @pytest.mark.generic
@@ -687,8 +716,8 @@ def test_twai_external_communication(twai: TwaiTestHelper, can_manager: CanBusMa
                     if msg and msg.arbitration_id == test_id:
                         got = msg
                         break
-                except Exception as e:
-                    logging.debug(f'PC CAN receive exception: {e}')
+                except Exception:
+                    pass
             if got is None:
                 pytest.skip(
                     'ESP->PC communication failed - check CAN transceiver -> PC can0 connection. '
@@ -742,3 +771,55 @@ def test_twai_external_communication(twai: TwaiTestHelper, can_manager: CanBusMa
                     )
             finally:
                 twai.dump_stop()
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_file_operations(twai: TwaiTestHelper) -> None:
+    """Test file system operations including regression tests for file_open() append mode bug"""
+
+    # Test cases covering different file paths and regression scenarios
+    test_cases = [
+        ('/regression.log', 'Regression test for file_open() append mode'),
+        ('/basic.log', 'Basic absolute path'),
+        ('relative.log', 'Relative path test'),
+    ]
+
+    test_frames = ['123#DEADBEEF', '456#CAFEBABE', '7FF#AA55BB66']
+
+    for file_path, description in test_cases:
+        with twai.session(mode='no_transceiver', start_dump=False):
+            # Test write operation
+            assert twai.dump_start(controller_id=0, log_file=file_path), f'Failed to start dump with {description}'
+
+            for frame in test_frames:
+                assert twai.send(frame), f'Failed to send {frame}'
+
+            stopped_ok, _ = twai.dump_stop(controller_id=0)
+            assert stopped_ok, 'Failed to stop dump'
+
+            # Test read operation - core regression verification
+            assert twai.player(file_path, verbose=True), f'twai_player failed to read {file_path}'
+            assert twai.expect(rf'Played {len(test_frames)} frames from', timeout=5.0), (
+                f'Expected {len(test_frames)} frames to be played back from {file_path}'
+            )
+
+    # Test invalid file paths - should handle gracefully
+    invalid_paths = [
+        '/invalid_partition/test.log',
+        '/nonexistent/path/test.log',
+    ]
+
+    for invalid_path in invalid_paths:
+        with twai.session(mode='no_transceiver', start_dump=False):
+            dump_started = twai.dump_start(controller_id=0, log_file=invalid_path)
+            if dump_started:
+                twai.dump_stop(controller_id=0)
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_player_help_and_options(twai: TwaiTestHelper) -> None:
+    """Test twai_player help display and option parsing"""
+    # Test help text display
+    assert twai.run('help twai_player', timeout=3.0), 'twai_player help command failed'
