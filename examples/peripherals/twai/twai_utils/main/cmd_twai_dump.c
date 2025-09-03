@@ -22,6 +22,42 @@
 #include "twai_utils_parser.h"
 
 #define DUMP_OUTPUT_LINE_SIZE 128
+
+/** @brief Estimated CAN frame overhead bits (worst case) */
+#define CAN_FRAME_OVERHEAD_BITS 64   /* SOF + ID + Control + CRC + EOF + stuffing */
+
+/**
+ * @brief Estimate total bits for a CAN frame (for busload calculation)
+ *
+ * @param[in] frame Pointer to TWAI frame
+ *
+ * @return Estimated total bits including overhead and stuffing
+ */
+static uint32_t estimate_frame_bits(const twai_frame_t *frame)
+{
+    uint32_t data_bits;
+
+    /* Calculate data bits based on DLC */
+    if (frame->header.fdf) {
+        /* CAN FD frame */
+        data_bits = twaifd_dlc2len(frame->header.dlc) * 8;
+    } else {
+        /* Classic CAN frame */
+        data_bits = (frame->header.dlc > 8 ? 8 : frame->header.dlc) * 8;
+    }
+
+    uint32_t overhead_bits = CAN_FRAME_OVERHEAD_BITS;
+
+    /* Add extended ID overhead for 29-bit frames */
+    if (frame->header.ide) {
+        overhead_bits += 18;  /* Extended ID adds 18 extra bits */
+    }
+
+    /* Worst-case bitstuffing: assume 20% extra bits */
+    uint32_t stuffed_bits = (data_bits + overhead_bits) * 120 / 100;
+
+    return stuffed_bits;
+}
 /**
  * @brief Structure for queuing received frames with embedded buffer
  */
@@ -180,6 +216,23 @@ static IRAM_ATTR bool twai_dump_rx_done_cb(twai_node_handle_t handle, const twai
     if (ESP_OK == twai_node_receive_from_isr(handle, &item.frame)) {
         item.timestamp_us = esp_timer_get_time();
 
+        /* Update busload statistics (always collected, regardless of dump/busload running state) */
+        uint32_t frame_bits = estimate_frame_bits(&item.frame);
+        uint32_t payload_bits;
+
+        if (item.frame.header.fdf) {
+            /* CAN FD frame */
+            payload_bits = twaifd_dlc2len(item.frame.header.dlc) * 8;
+        } else {
+            /* Classic CAN frame */
+            payload_bits = (item.frame.header.dlc > 8 ? 8 : item.frame.header.dlc) * 8;
+        }
+
+        /* Update busload statistics atomically */
+        atomic_fetch_add(&controller->dump_ctx.busload_frame_count, 1);
+        atomic_fetch_add(&controller->dump_ctx.busload_total_bits, frame_bits);
+        atomic_fetch_add(&controller->dump_ctx.busload_payload_bits, payload_bits);
+
         /* Non-blocking queue send with explicit error handling */
         if (xQueueSendFromISR(controller->dump_ctx.rx_queue, &item, &higher_priority_task_woken) != pdTRUE) {
             /* Queue full - frame dropped silently to maintain ISR performance */
@@ -238,6 +291,12 @@ static esp_err_t twai_dump_init_controller(twai_controller_ctx_t *controller)
     atomic_init(&controller->dump_ctx.is_running, false);
     controller->dump_ctx.rx_queue = NULL;
     controller->dump_ctx.dump_task_handle = NULL;
+
+    /* Initialize busload statistics */
+    atomic_init(&controller->dump_ctx.busload_frame_count, 0);
+    atomic_init(&controller->dump_ctx.busload_total_bits, 0);
+    atomic_init(&controller->dump_ctx.busload_payload_bits, 0);
+    atomic_init(&controller->dump_ctx.busload_reset_count, 0);
 
     return ESP_OK;
 }
@@ -566,4 +625,54 @@ void unregister_twai_dump_commands(void)
     }
 
     ESP_LOGI(TAG, "TWAI dump commands unregistered and resources cleaned up");
+}
+
+/**
+ * @brief Reset busload statistics counters (for interval-based monitoring)
+ *
+ * @param[in] controller_id Controller ID to reset statistics for
+ * @param[out] frame_count Previous frame count before reset
+ * @param[out] total_bits Previous total bits before reset
+ * @param[out] payload_bits Previous payload bits before reset
+ */
+void twai_dump_reset_busload_stats(int controller_id, uint32_t *frame_count,
+                                   uint64_t *total_bits, uint64_t *payload_bits)
+{
+    twai_controller_ctx_t *controller = get_controller_by_id(controller_id);
+    if (!controller) {
+        if (frame_count) {
+            *frame_count = 0;
+        }
+        if (total_bits) {
+            *total_bits = 0;
+        }
+        if (payload_bits) {
+            *payload_bits = 0;
+        }
+        return;
+    }
+
+    twai_dump_ctx_t *dump_ctx = &controller->dump_ctx;
+
+    /* Atomically exchange values to reset (returns previous value) */
+    if (frame_count) {
+        *frame_count = atomic_exchange(&dump_ctx->busload_frame_count, 0);
+    } else {
+        atomic_store(&dump_ctx->busload_frame_count, 0);
+    }
+
+    if (total_bits) {
+        *total_bits = atomic_exchange(&dump_ctx->busload_total_bits, 0);
+    } else {
+        atomic_store(&dump_ctx->busload_total_bits, 0);
+    }
+
+    if (payload_bits) {
+        *payload_bits = atomic_exchange(&dump_ctx->busload_payload_bits, 0);
+    } else {
+        atomic_store(&dump_ctx->busload_payload_bits, 0);
+    }
+
+    /* Increment reset counter for debugging */
+    atomic_fetch_add(&dump_ctx->busload_reset_count, 1);
 }

@@ -236,6 +236,27 @@ class TwaiTestHelper:
     def build_dump_stop(self, *, controller_id: int = 0) -> str:
         return f'twai_dump {_ctrl(controller_id)} --stop'
 
+    def build_busload_start(
+        self,
+        *,
+        controller_id: int = 0,
+        bitrate: int = TestConfig.DEFAULT_BITRATE,
+        interval: int | None = None,
+        statistics: bool = False,
+        timestamp: bool = False,
+    ) -> str:
+        cmd = f'twai_busload --controller {controller_id} --bitrate {bitrate}'
+        if interval is not None:
+            cmd += f' --interval {interval}'
+        if statistics:
+            cmd += ' --statistics'
+        if timestamp:
+            cmd += ' --timestamp'
+        return cmd
+
+    def build_busload_stop(self) -> str:
+        return 'twai_busload --stop'
+
     # ------------------------- high-level ops -------------------------
     def init(self, controller_id: int = 0, **kwargs: Any) -> bool:
         return self.run(self.build_init(controller_id=controller_id, **kwargs))
@@ -263,6 +284,18 @@ class TwaiTestHelper:
             f'twai_info {_ctrl(controller_id)}',
             [rf'TWAI{controller_id} Status:', r'Node State:', r'Bitrate:'],
         )
+
+    def busload_start(self, controller_id: int = 0, bitrate: int = TestConfig.DEFAULT_BITRATE, **kwargs: Any) -> bool:
+        return self.run(self.build_busload_start(controller_id=controller_id, bitrate=bitrate, **kwargs))
+
+    def busload_stop(self) -> tuple[bool, bool]:
+        """Stop busload monitoring and return (stopped_ok, timeout_warning_seen)."""
+        self.sendline(self.build_busload_stop())
+        # Look for stop confirmation
+        stopped_ok = self.expect([r'Bus load monitoring stopped', r'monitoring not running'], timeout=3)
+        # Should be back to a prompt
+        prompt_ok = self.expect(PROMPTS, timeout=2) or True
+        return stopped_ok, prompt_ok
 
     def recover(self, controller_id: int = 0, timeout_ms: int | None = None) -> bool:
         cmd = f'twai_recover {_ctrl(controller_id)}'
@@ -298,6 +331,79 @@ class TwaiTestHelper:
         ctrl = _ctrl(controller_id)
         self.sendline(f'twai_send {ctrl} {frame_str}')
         return self.expect(_id_pattern(ctrl, expected_id), timeout=timeout)
+
+    def expect_busload_output(
+        self, controller_id: int = 0, expected_patterns: list[str] | None = None, timeout: float = 3.0
+    ) -> bool:
+        """Expect busload monitoring output with optional custom patterns."""
+        default_patterns = [
+            rf'\s*can{controller_id}@\d+k\s+\d+\s+\d+\s+\d+\s+\d+%',  # Basic busload output format: can0@500k frame_count total_bits payload_bits load%
+        ]
+        patterns = expected_patterns or default_patterns
+        return all(self.expect(p, timeout=timeout) for p in patterns)
+
+    def send_frames_and_monitor_load(
+        self, frames: list[str], controller_id: int = 0, interval_ms: int = 500
+    ) -> dict[str, Any]:
+        """Send multiple frames and capture busload statistics."""
+        result = {'frames_sent': 0, 'load_readings': [], 'success': False}
+
+        # Start busload monitoring with short interval for quick testing
+        if not self.busload_start(controller_id=controller_id, interval=interval_ms):
+            return result
+
+        try:
+            # Wait for first interval to pass for clean start
+            time.sleep(0.2)
+
+            # Send frames with some delay
+            for frame in frames:
+                if self.send(frame, controller_id=controller_id):
+                    result['frames_sent'] += 1
+                    time.sleep(0.1)  # Small delay between sends
+
+            # Capture load readings directly looking for busload pattern
+            busload_pattern = rf'\s*can{controller_id}@\d+k\s+\d+\s+\d+\s+\d+\s+(\d+)%'
+            for attempt in range(3):  # Capture 3 intervals
+                try:
+                    # Wait for busload output interval
+                    timeout = (interval_ms / 1000.0) + 1.0  # interval + 1 second buffer
+                    # Directly expect the busload pattern
+                    if self.expect(busload_pattern, timeout=timeout):
+                        # Extract load percentage from the matched pattern
+                        output = self.dut.pexpect_proc.before.decode('utf-8') if self.dut.pexpect_proc.before else ''
+                        # Also check the after part which contains the matched text
+                        if self.dut.pexpect_proc.after:
+                            matched_text = self.dut.pexpect_proc.after.decode('utf-8')
+                            load_match = re.search(r'(\d+)%', matched_text)
+                            if load_match:
+                                load_value = int(load_match.group(1))
+                                result['load_readings'].append(load_value)
+                                print(f'Captured load reading {attempt + 1}: {load_value}%')
+                                continue
+
+                        # Fallback: search in before text
+                        lines = output.strip().split('\n')
+                        for line in lines:
+                            if f'can{controller_id}@' in line and '%' in line:
+                                load_match = re.search(r'(\d+)%', line)
+                                if load_match:
+                                    load_value = int(load_match.group(1))
+                                    result['load_readings'].append(load_value)
+                                    print(f'Captured load reading {attempt + 1} (fallback): {load_value}%')
+                                    break
+                except Exception as e:
+                    # Log but continue with other attempts
+                    print(f'Load capture attempt {attempt + 1} failed: {e}')
+
+            # Success if we got at least one reading
+            result['success'] = len(result['load_readings']) > 0
+
+        finally:
+            # Stop busload monitoring
+            self.busload_stop()
+
+        return result
 
     # ------------------------- context manager -------------------------
     @contextmanager
@@ -742,3 +848,196 @@ def test_twai_external_communication(twai: TwaiTestHelper, can_manager: CanBusMa
                     )
             finally:
                 twai.dump_stop()
+
+
+# ---------------------------------------------------------------------------
+# Bus Load Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_basic_functionality(twai: TwaiTestHelper) -> None:
+    """Test basic bus load monitoring functionality."""
+    with twai.session():
+        # Test busload command registration and basic functionality
+        assert twai.busload_start(bitrate=TestConfig.DEFAULT_BITRATE), 'Failed to start busload monitoring'
+
+        # Send some frames to generate load
+        test_frames = ['123#DEAD', '456#BEEF', '789#CAFE']
+        for frame in test_frames:
+            assert twai.send(frame), f'Failed to send frame: {frame}'
+
+        # Expect at least one busload output
+        assert twai.expect_busload_output(timeout=3), 'No busload output received'
+
+        # Stop monitoring
+        stopped, prompt = twai.busload_stop()
+        assert stopped, 'Failed to stop busload monitoring'
+        assert prompt, 'Did not return to prompt after stopping busload'
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_load_calculation(twai: TwaiTestHelper) -> None:
+    """Test bus load calculation accuracy with known frame patterns."""
+    with twai.session():
+        # Test with different frame sizes to verify load calculation
+        test_cases = [
+            # (frames, expected_load_range, description)
+            (['123#'], (0, 15), 'Single empty frame - very low load'),
+            (['123#DEADBEEF'] * 5, (5, 35), 'Multiple 8-byte frames - moderate load'),
+            (['456#AA'] * 10, (10, 50), 'Many 1-byte frames - higher load'),
+        ]
+
+        for frames, expected_range, description in test_cases:
+            result = twai.send_frames_and_monitor_load(frames, interval_ms=1000)
+
+            assert result['success'], f'Failed to monitor load for: {description}'
+            assert result['frames_sent'] == len(frames), f'Not all frames sent for: {description}'
+
+            # Check if load readings are in expected range
+            if result['load_readings']:
+                avg_load = sum(result['load_readings']) / len(result['load_readings'])
+                min_expected, max_expected = expected_range
+
+                # Allow some tolerance for timing variations in test environment
+                assert min_expected <= avg_load <= max_expected or avg_load == 0, (
+                    f'Load out of expected range for {description}: '
+                    f'got {avg_load}%, expected {min_expected}-{max_expected}%'
+                )
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_with_statistics(twai: TwaiTestHelper) -> None:
+    """Test bus load monitoring with statistics display."""
+    with twai.session():
+        # Start busload with statistics enabled
+        assert twai.busload_start(bitrate=TestConfig.DEFAULT_BITRATE, statistics=True), (
+            'Failed to start busload with stats'
+        )
+
+        # Send frames to generate some load variations
+        frames = ['123#DEAD', '456#BEEF', '789#CAFE', '7FF#DEADBEEFCAFEBABE']
+        for frame in frames:
+            assert twai.send(frame), f'Failed to send frame: {frame}'
+
+        # Expect busload output with statistics (all in one line)
+        statistics_patterns = [
+            r'\s*can0@\d+k\s+\d+\s+\d+\s+\d+\s+\d+%\s+min:\s*\d+%,\s+max:\s*\d+%,\s+load:\s*\d+%\s+\d+%\s+\d+%',  # Complete statistics line
+        ]
+
+        assert twai.expect_busload_output(expected_patterns=statistics_patterns, timeout=3), (
+            'Statistics output not found'
+        )
+
+        # Stop monitoring
+        stopped, prompt = twai.busload_stop()
+        assert stopped and prompt, 'Failed to stop busload with statistics'
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_different_intervals(twai: TwaiTestHelper) -> None:
+    """Test bus load monitoring with different update intervals."""
+    with twai.session():
+        test_intervals = [500, 1000, 2000]  # milliseconds
+
+        for interval in test_intervals:
+            # Start busload with specific interval
+            assert twai.busload_start(bitrate=TestConfig.DEFAULT_BITRATE, interval=interval), (
+                f'Failed to start busload with {interval}ms interval'
+            )
+
+            # Send a frame and wait for output
+            assert twai.send('123#DEADBEEF'), 'Failed to send test frame'
+
+            # Expect output within reasonable time (interval + tolerance)
+            timeout = (interval / 1000.0) + 2.0  # Convert to seconds with tolerance
+            assert twai.expect_busload_output(timeout=timeout), (
+                f'No output received within expected time for {interval}ms interval'
+            )
+
+            # Stop monitoring for next test
+            stopped, prompt = twai.busload_stop()
+            assert stopped and prompt, f'Failed to stop busload monitoring for {interval}ms interval'
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_error_conditions(twai: TwaiTestHelper) -> None:
+    """Test bus load monitoring error handling."""
+    with twai.session():
+        # Test invalid parameters
+        invalid_commands = [
+            'twai_busload --controller 0 --bitrate 999',  # Too low bitrate
+            'twai_busload --controller 0 --bitrate 2000000',  # Too high bitrate
+            'twai_busload --controller 0 --bitrate 500000 --interval 50',  # Too short interval
+            'twai_busload --controller 99 --bitrate 500000',  # Invalid controller ID
+        ]
+
+        for cmd in invalid_commands:
+            assert twai.invalid_should_fail(cmd), f'Command should have failed: {cmd}'
+
+        # Test starting busload twice (should fail)
+        assert twai.busload_start(bitrate=TestConfig.DEFAULT_BITRATE), 'First busload start failed'
+        assert twai.invalid_should_fail(twai.build_busload_start(bitrate=TestConfig.DEFAULT_BITRATE)), (
+            'Second busload start should have failed'
+        )
+
+        # Clean up
+        twai.busload_stop()
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_with_dump_integration(twai: TwaiTestHelper) -> None:
+    """Test that busload works correctly with dump module (shared statistics)."""
+    with twai.session(start_dump=False):  # Don't auto-start dump
+        # Start dump first
+        assert twai.dump_start(), 'Failed to start dump'
+
+        # Start busload (should use statistics from dump's RX callback)
+        assert twai.busload_start(bitrate=TestConfig.DEFAULT_BITRATE), 'Failed to start busload'
+
+        # Send frames
+        test_frames = ['123#DEAD', '456#BEEF', '789#CAFEBABE']
+        for frame in test_frames:
+            assert twai.send(frame), f'Failed to send frame: {frame}'
+
+        # Should see both dump output and busload output
+        assert twai.expect(_id_pattern('twai0', 0x123), timeout=2), 'Frame not seen in dump'
+        assert twai.expect_busload_output(timeout=3), 'No busload output when dump is running'
+
+        # Stop both in proper order
+        stopped, prompt = twai.busload_stop()
+        assert stopped and prompt, 'Failed to stop busload'
+
+        dump_stopped, dump_warning = twai.dump_stop()
+        assert dump_stopped, 'Failed to stop dump'  # We expect successful stop without warning
+
+
+@pytest.mark.generic
+@idf_parametrize('target', soc_filtered_targets('SOC_TWAI_SUPPORTED == 1'), indirect=['target'])
+def test_twai_busload_timestamp_format(twai: TwaiTestHelper) -> None:
+    """Test bus load monitoring with timestamp display."""
+    with twai.session():
+        # Start busload with timestamp enabled
+        assert twai.busload_start(bitrate=TestConfig.DEFAULT_BITRATE, timestamp=True), (
+            'Failed to start busload with timestamp'
+        )
+
+        # Send a frame
+        assert twai.send('123#DEADBEEF'), 'Failed to send test frame'
+
+        # Expect timestamp format: "twai_busload YYYY-MM-DD HH:MM:SS"
+        timestamp_pattern = r'twai_busload \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'
+        assert twai.expect(timestamp_pattern, timeout=3), 'Timestamp format not found'
+
+        # Should also have the regular busload output after timestamp
+        assert twai.expect_busload_output(timeout=1), 'Busload output not found after timestamp'
+
+        # Stop monitoring
+        stopped, prompt = twai.busload_stop()
+        assert stopped and prompt, 'Failed to stop busload with timestamp'

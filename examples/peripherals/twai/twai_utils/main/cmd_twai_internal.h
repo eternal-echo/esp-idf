@@ -70,6 +70,12 @@ typedef struct {
     timestamp_mode_t timestamp_mode;   /**< Time stamp mode */
     int64_t start_time_us;            /**< Start time in microseconds */
     int64_t last_frame_time_us;       /**< Last frame timestamp for delta */
+
+    /* Bus load statistics (collected in RX callback) */
+    atomic_uint_fast32_t busload_frame_count;      /**< Total frame count */
+    atomic_uint_fast64_t busload_total_bits;       /**< Total bits transmitted */
+    atomic_uint_fast64_t busload_payload_bits;     /**< Payload bits only */
+    atomic_uint_fast32_t busload_reset_count;      /**< Statistics reset counter for interval detection */
 } twai_dump_ctx_t;
 
 /**
@@ -116,6 +122,11 @@ void register_twai_send_commands(void);
 void register_twai_dump_commands(void);
 
 /**
+ * @brief Register TWAI busload commands with console
+ */
+void register_twai_busload_commands(void);
+
+/**
  * @brief Unregister TWAI core commands and cleanup resources
  */
 void unregister_twai_core_commands(void);
@@ -131,6 +142,11 @@ void unregister_twai_send_commands(void);
 void unregister_twai_dump_commands(void);
 
 /**
+ * @brief Unregister TWAI busload commands and cleanup resources
+ */
+void unregister_twai_busload_commands(void);
+
+/**
  * @brief Stop dump and wait for task to exit naturally
  *
  * @param[in] controller_id Controller ID to stop dump for
@@ -138,6 +154,17 @@ void unregister_twai_dump_commands(void);
  * @return @c ESP_OK on success, error code on failure
  */
 esp_err_t twai_dump_stop_internal(int controller_id);
+
+/**
+ * @brief Reset busload statistics counters (for interval-based monitoring)
+ *
+ * @param[in] controller_id Controller ID to reset statistics for
+ * @param[out] frame_count Previous frame count before reset
+ * @param[out] total_bits Previous total bits before reset
+ * @param[out] payload_bits Previous payload bits before reset
+ */
+void twai_dump_reset_busload_stats(int controller_id, uint32_t *frame_count,
+                                   uint64_t *total_bits, uint64_t *payload_bits);
 
 #ifdef __cplusplus
 }

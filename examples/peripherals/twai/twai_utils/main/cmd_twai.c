@@ -39,11 +39,13 @@ void register_twai_commands(void)
     register_twai_core_commands();
     register_twai_send_commands();
     register_twai_dump_commands();
+    register_twai_busload_commands();
     ESP_LOGI(TAG, "TWAI commands registered successfully");
 }
 
 void unregister_twai_commands(void)
 {
+    unregister_twai_busload_commands();
     unregister_twai_dump_commands();
     unregister_twai_send_commands();
     unregister_twai_core_commands();
